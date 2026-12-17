@@ -5,13 +5,16 @@ import {
   ChartLine,
   Compass,
   Fingerprint,
+  Handshake,
   Package,
   Images,
   LayoutDashboard,
   Megaphone,
+  MessageCircle,
   MessageSquareText,
   MousePointerClick,
   Palette,
+  PhoneCall,
   Radar,
   SearchCheck,
   Settings,
@@ -67,6 +70,14 @@ export const NAV_GROUPS: NavGroup[] = [
     ],
   },
   {
+    label: "Sales",
+    items: [
+      { id: "sales", label: "Sales Pipeline", segment: "sales", icon: Handshake, description: "Lead pipeline, follow-ups due and conversions", status: "available", phase: 5 },
+      { id: "sales-leads", label: "Leads", segment: "sales/leads", icon: PhoneCall, description: "Call leads from Meta ads, campaigns and inbound calls; notes, status and WhatsApp templates", status: "available", phase: 5 },
+      { id: "sales-templates", label: "WhatsApp Templates", segment: "sales/templates", icon: MessageCircle, description: "Ready-to-send WhatsApp messages the sales team sends to leads", status: "available", phase: 5 },
+    ],
+  },
+  {
     label: "Intelligence",
     items: [
       { id: "analytics", label: "Analytics & Insights", segment: "analytics", icon: ChartLine, description: "Cross-platform reporting with clear data sources", status: "available", phase: 5 },
@@ -91,6 +102,19 @@ export function navItem(id: string): NavItem {
   const item = NAV_ITEMS.find((i) => i.id === id)
   if (!item) throw new Error(`Unknown nav item ${id}`)
   return item
+}
+
+/** The nav item for a path under /w/[orgSlug]/ — the most specific segment wins (sales/leads over sales). */
+export function navItemForPath(pathname: string): { group: string; item: NavItem } | null {
+  const rest = pathname.split("/").slice(3).join("/")
+  let best: { group: string; item: NavItem } | null = null
+  for (const group of NAV_GROUPS) {
+    for (const item of group.items) {
+      if (rest !== item.segment && !rest.startsWith(`${item.segment}/`)) continue
+      if (!best || item.segment.length > best.item.segment.length) best = { group: group.label, item }
+    }
+  }
+  return best
 }
 
 export function workspaceHref(orgSlug: string, segment: string): string {

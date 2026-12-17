@@ -1,6 +1,7 @@
 import "server-only"
 
 import { notFound, redirect } from "next/navigation"
+import { connection } from "next/server"
 import { cache } from "react"
 import { z } from "zod"
 
@@ -20,6 +21,7 @@ import {
 import type { UsageSnapshot, WorkspaceContext, WorkspaceSummary } from "@/lib/domain/workspace"
 import { isSupabaseConfigured } from "@/lib/env/public"
 import { configuredProviderIds } from "@/lib/ai/provider"
+import { withAuthTimeout } from "@/lib/supabase/auth-timeout"
 import { createSupabaseServerClient } from "@/lib/supabase/server"
 
 export class PermissionError extends Error {
@@ -98,8 +100,16 @@ export const resolveWorkspace = cache(async (orgSlug: string): Promise<ResolvedW
     }
   }
 
+  // Workspace context is per-user and time-dependent (cache TTL via Date.now, month-to-date usage),
+  // so it must render at request time, never during a (runtime) prerender.
+  await connection()
+
   const supabase = await createSupabaseServerClient()
-  const { data: sessionData } = await supabase.auth.getSession()
+  const { data: sessionData } = await withAuthTimeout(
+    supabase.auth.getSession(),
+    { data: { session: null }, error: null },
+    "Workspace session lookup"
+  )
   const userId = sessionData.session?.user?.id ?? null
   if (!userId) redirect(`/login?next=/w/${encodeURIComponent(orgSlug)}/overview`)
 

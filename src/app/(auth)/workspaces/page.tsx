@@ -4,6 +4,7 @@ import { Suspense } from "react"
 
 import { Skeleton } from "@/components/ui/skeleton"
 import { isSupabaseConfigured } from "@/lib/env/public"
+import { withAuthTimeout } from "@/lib/supabase/auth-timeout"
 import { createSupabaseServerClient } from "@/lib/supabase/server"
 
 /** Sends the signed-in user to their first workspace, or to workspace creation. */
@@ -12,7 +13,11 @@ async function WorkspaceRedirect(): Promise<never> {
   if (!isSupabaseConfigured()) redirect("/w/demo/overview")
 
   const supabase = await createSupabaseServerClient()
-  const { data: claims } = await supabase.auth.getClaims()
+  const { data: claims } = await withAuthTimeout(
+    supabase.auth.getClaims(),
+    { data: null, error: null },
+    "Workspace claims lookup"
+  )
   if (!claims?.claims?.sub) redirect("/login")
 
   const { data } = await supabase

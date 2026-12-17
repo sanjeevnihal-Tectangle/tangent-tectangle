@@ -3,6 +3,7 @@ import "server-only"
 import { createClient, type SupabaseClient } from "@supabase/supabase-js"
 
 import { ApprovalError, canTransition, hashPayload, transition, type ApprovalRequest, type ApprovalStatus, type ExternalActionType, type FinancialImpact } from "@/lib/approvals/engine"
+import { createSupabaseSalesRepository } from "@/lib/data/sales-repository-supabase"
 import type { Role } from "@/lib/auth/permissions"
 import type { AuditRecord, MemberView, WorkspaceRepository } from "@/lib/data/types"
 import type { AdAccountView } from "@/lib/domain/ads"
@@ -415,6 +416,8 @@ export function createSupabaseRepository(
 
   return {
     persistence: "supabase",
+
+    ...createSupabaseSalesRepository(supabase, organizationId, userId),
 
     async getBusinessProfile() {
       const row = check(
@@ -1921,6 +1924,24 @@ export function createSupabaseRepository(
       return parsed.data
     },
 
+    async findExistingProviderMessageIds(providerMessageIds) {
+      const ids = [...new Set(providerMessageIds.filter(Boolean))]
+      if (ids.length === 0) return new Set<string>()
+      const found = await supabase
+        .from("conversation_messages")
+        .select("provider_message_id")
+        .eq("organization_id", organizationId)
+        .in("provider_message_id", ids)
+      if (found.error) {
+        if (isMissingRelation(found.error)) return new Set<string>()
+        throw new RepositoryError("Lookup conversation messages", found.error)
+      }
+      return new Set(
+        (found.data as { provider_message_id: string | null }[])
+          .map((row) => row.provider_message_id)
+          .filter((id): id is string => Boolean(id))
+      )
+    },
     async upsertConversationMessage(input) {
       if (input.providerMessageId) {
         const existing = await supabase

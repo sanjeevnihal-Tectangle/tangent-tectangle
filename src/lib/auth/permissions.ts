@@ -5,6 +5,7 @@ export const ROLES = [
   "designer",
   "analyst",
   "viewer",
+  "sales",
 ] as const
 
 export type Role = (typeof ROLES)[number]
@@ -16,6 +17,7 @@ export const ROLE_LABELS: Record<Role, string> = {
   designer: "Designer",
   analyst: "Analyst",
   viewer: "Viewer",
+  sales: "Sales executive",
 }
 
 export const PERMISSIONS = [
@@ -34,6 +36,8 @@ export const PERMISSIONS = [
   "integrations.manage",
   "analytics.view",
   "audit.view",
+  "sales.work",
+  "sales.manage",
 ] as const
 
 export type Permission = (typeof PERMISSIONS)[number]
@@ -55,10 +59,13 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
     "campaigns.manage",
     "ads.manage",
     "analytics.view",
+    "sales.work",
+    "sales.manage",
   ],
   designer: ["brand.edit", "ai.run", "content.create", "analytics.view"],
   analyst: ["ai.run", "analytics.view", "audit.view"],
   viewer: ["analytics.view"],
+  sales: ["sales.work", "analytics.view"],
 }
 
 export function can(role: Role, permission: Permission): boolean {

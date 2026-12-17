@@ -19,16 +19,10 @@ import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
 import { SidebarTrigger } from "@/components/ui/sidebar"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { NAV_GROUPS, workspaceHref } from "@/lib/navigation"
+import { navItemForPath, workspaceHref } from "@/lib/navigation"
 
 function useCurrentNav() {
-  const pathname = usePathname()
-  const segment = pathname.split("/")[3] ?? ""
-  for (const group of NAV_GROUPS) {
-    const item = group.items.find((i) => i.segment === segment)
-    if (item) return { group: group.label, item }
-  }
-  return null
+  return navItemForPath(usePathname())
 }
 
 export function Topbar() {

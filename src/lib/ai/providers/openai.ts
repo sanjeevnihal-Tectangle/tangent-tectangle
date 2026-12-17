@@ -32,9 +32,13 @@ export function toProviderError(error: unknown): ProviderError {
     } else if (status === undefined || status >= 500) {
       kind = "unavailable"
       message = "OpenAI is temporarily unavailable."
-    } else if (status === 400 || status === 404) {
+    } else if (status === 404) {
+      // A model the key can't use is a configuration problem, like a bad key: cool down instead of retrying every call.
+      kind = "auth"
+      message = "The configured OpenAI model is not available to this key."
+    } else if (status === 400) {
       kind = "invalid_request"
-      message = status === 404 ? "The configured OpenAI model is not available to this key." : `OpenAI rejected the request: ${error.message}`
+      message = `OpenAI rejected the request: ${error.message}`
     }
     return new ProviderError(message, kind, "openai", error)
   }

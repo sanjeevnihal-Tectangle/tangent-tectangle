@@ -1,6 +1,8 @@
 import { createServerClient } from "@supabase/ssr"
 import { NextResponse, type NextRequest } from "next/server"
 
+import { withAuthTimeout } from "@/lib/supabase/auth-timeout"
+
 /** Refreshes the Supabase session cookie and returns the signed-in user id, if any. */
 export async function refreshSession(
   request: NextRequest,
@@ -26,7 +28,11 @@ export async function refreshSession(
     },
   })
 
-  const { data } = await supabase.auth.getSession()
+  const { data } = await withAuthTimeout(
+    supabase.auth.getSession(),
+    { data: { session: null }, error: null },
+    "Session refresh in proxy"
+  )
   const userId = data.session?.user?.id ?? null
   return { response, userId }
 }
