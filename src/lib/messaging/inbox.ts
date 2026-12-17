@@ -299,6 +299,45 @@ function bodyLooksLike(haystack: string, needle: string): boolean {
   return haystack.toLowerCase().includes(snippet)
 }
 
+function looksLikeBareGreeting(text: string): boolean {
+  const t = text
+    .trim()
+    .toLowerCase()
+    .replace(/[!?.,]+$/g, "")
+    .replace(/\s+/g, " ")
+  if (!t || t.length > 40) return false
+  return [
+    "hi",
+    "hello",
+    "hey",
+    "hola",
+    "namaste",
+    "good morning",
+    "good afternoon",
+    "good evening",
+    "hi there",
+    "hello there",
+    "hey there",
+  ].includes(t)
+}
+
+/** True only when the *latest* inbound with this body already has an outbound after it. */
+function latestInboundAlreadyFollowedUp(
+  messages: { direction: string; body: string }[],
+  inboundBody: string
+): boolean {
+  const needle = inboundBody.trim().slice(0, 500)
+  let lastIdx = -1
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]
+    if (m?.direction === "inbound" && m.body.trim().slice(0, 500) === needle) {
+      lastIdx = i
+    }
+  }
+  if (lastIdx < 0) return false
+  return messages.slice(lastIdx + 1).some((x) => x.direction === "outbound")
+}
+
 /**
  * Recover intake progress when welcome/questions were sent before metadata existed
  * (manual Instagram send, draft send, or older builds).
@@ -357,18 +396,14 @@ export function hydrateIntakeStateFromMessages(input: {
     if (!asked) continue
     const nextInbound = input.messages.slice(i + 1).find((m) => m.direction === "inbound")
     if (!nextInbound?.body.trim()) continue
-    // If we already sent a branch reply after that inbound, keep the answer but don't re-fire.
-    const afterInbound = input.messages.slice(input.messages.indexOf(nextInbound) + 1)
-    const alreadyFollowedUp = afterInbound.some((m) => m.direction === "outbound")
+    // Don't treat a bare "Hi/Hello" as the qualification answer.
+    if (looksLikeBareGreeting(nextInbound.body)) continue
     state = {
       ...state,
       answers: {
         ...state.answers,
         [asked.key]: nextInbound.body.trim().slice(0, 500),
       },
-    }
-    if (alreadyFollowedUp && questions.every((q) => !state.askedKeys.includes(q.key) || state.answers[q.key])) {
-      // All asked questions answered and follow-ups exist — leave completed as-is.
     }
   }
 
@@ -405,7 +440,23 @@ export function resolveIntakeReply(input: {
     welcomeMessage: welcome,
     messages: input.recentMessages ?? [],
   })
-  if (state.completed) return null
+  // Recover mistaken completion when the stored "answer" was only a greeting (e.g. second "Hi").
+  if (state.completed) {
+    const doneKey = state.askedKeys[state.askedKeys.length - 1]
+    const doneAnswer = doneKey ? state.answers[doneKey] : null
+    if (
+      doneKey &&
+      doneAnswer &&
+      looksLikeBareGreeting(doneAnswer) &&
+      !latestInboundAlreadyFollowedUp(input.recentMessages ?? [], latestInbound)
+    ) {
+      const restAnswers = { ...state.answers }
+      delete restAnswers[doneKey]
+      state = { ...state, completed: false, answers: restAnswers }
+    } else {
+      return null
+    }
+  }
 
   // Capture answer for the last asked question, then branch on it.
   const lastAsked = state.askedKeys[state.askedKeys.length - 1]
@@ -413,18 +464,24 @@ export function resolveIntakeReply(input: {
   if (state.welcomeSent && lastAsked && latestInbound.trim()) {
     const existing = state.answers[lastAsked]
     const inbound = latestInbound.trim().slice(0, 500)
-    // Re-run branch when this inbound is the answer and we have not followed up yet
-    // (existing answer may have been hydrated from history without a follow-up outbound).
-    const followUpAlreadySent = (input.recentMessages ?? []).some((m, idx, all) => {
-      if (m.direction !== "inbound" || m.body.trim().slice(0, 500) !== inbound) return false
-      return all.slice(idx + 1).some((x) => x.direction === "outbound")
-    })
-    if (!followUpAlreadySent && (!existing || existing === inbound)) {
-      state = {
-        ...state,
-        answers: { ...state.answers, [lastAsked]: inbound },
+    const followUpAlreadySent = latestInboundAlreadyFollowedUp(
+      input.recentMessages ?? [],
+      inbound
+    )
+    if (!followUpAlreadySent && (!existing || existing === inbound || looksLikeBareGreeting(existing))) {
+      // Bare greetings are not real answers — keep the question open and re-ask below.
+      if (looksLikeBareGreeting(inbound)) {
+        justAnsweredKey = null
+        const restAnswers = { ...state.answers }
+        delete restAnswers[lastAsked]
+        state = { ...state, answers: restAnswers, completed: false }
+      } else {
+        state = {
+          ...state,
+          answers: { ...state.answers, [lastAsked]: inbound },
+        }
+        justAnsweredKey = lastAsked
       }
-      justAnsweredKey = lastAsked
     }
   }
 
@@ -469,20 +526,40 @@ export function resolveIntakeReply(input: {
     }
   }
 
-  // Waiting for an answer to the current question — no outbound this turn.
+  // Waiting for an answer — if they only said hi again, re-ask the pending question.
   const pendingKey = state.askedKeys[state.askedKeys.length - 1]
   if (pendingKey && !state.answers[pendingKey]) {
+    const pending = questions.find((q) => q.key === pendingKey)
+    if (
+      pending &&
+      looksLikeBareGreeting(latestInbound) &&
+      !latestInboundAlreadyFollowedUp(input.recentMessages ?? [], latestInbound)
+    ) {
+      return {
+        draftReply: pending.prompt,
+        intent: "intake_reask",
+        confidence: 1,
+        shouldAutoReply: auto,
+        summary: `Intake: re-ask ${pending.key}`,
+        nextState: {
+          ...state,
+          welcomeSent: true,
+          askedKeys: state.askedKeys,
+          completed: false,
+        },
+        handoffToAi: false,
+      }
+    }
     return null
   }
 
   // Asked question already answered earlier without a follow-up — force branch once.
   if (pendingKey && state.answers[pendingKey]) {
     const answered = questions.find((q) => q.key === pendingKey)
-    const followUpAlreadySent = (input.recentMessages ?? []).some((m, idx, all) => {
-      if (m.direction !== "inbound") return false
-      if (m.body.trim().slice(0, 500) !== state.answers[pendingKey]) return false
-      return all.slice(idx + 1).some((x) => x.direction === "outbound")
-    })
+    const followUpAlreadySent = latestInboundAlreadyFollowedUp(
+      input.recentMessages ?? [],
+      state.answers[pendingKey]!
+    )
     if (answered && !followUpAlreadySent) {
       const branched = applyIntakeBranch({
         question: answered,

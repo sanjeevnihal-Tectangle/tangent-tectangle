@@ -1643,7 +1643,8 @@ export async function enableInstagramLiveInboxAction(
 
 export async function syncInstagramInboxAction(
   workspace: string,
-  connectedAccountId?: string
+  connectedAccountId?: string,
+  options?: { light?: boolean }
 ): Promise<
   MessagingResult<{
     conversations: number
@@ -1695,6 +1696,7 @@ export async function syncInstagramInboxAction(
       igUserId: account.externalAccountId,
       accessToken: token,
       ourIgUsername: account.displayName.replace(/^@/, ""),
+      light: Boolean(options?.light),
     })
 
     // Localhost cannot receive Meta webhooks — run intake/AI for new DMs + catch-up.
@@ -1711,12 +1713,21 @@ export async function syncInstagramInboxAction(
     }[] = [...result.newInbound]
 
     // Catch-up: latest inbound that still has no outbound after it (waiting for auto-reply).
-    const threads = await gate.repository.listConversationThreads({ limit: 20 })
-    for (const thread of threads) {
-      if (thread.channel !== "instagram") continue
-      if (thread.externalThreadKey.startsWith("ig_comments:")) continue
-      if (jobs.some((j) => j.threadId === thread.id)) continue
-      const messages = await gate.repository.listConversationMessages(thread.id)
+    // Only on the full sync (page open): light polls run every few seconds and already handle new DMs above.
+    const catchUpThreads = options?.light
+      ? []
+      : (await gate.repository.listConversationThreads({ limit: 20 })).filter(
+          (thread) =>
+            thread.channel === "instagram" &&
+            !thread.externalThreadKey.startsWith("ig_comments:") &&
+            !jobs.some((j) => j.threadId === thread.id)
+        )
+    // Fetch every candidate thread's messages in parallel rather than one round-trip at a time.
+    const catchUpMessages = await Promise.all(
+      catchUpThreads.map((thread) => gate.repository.listConversationMessages(thread.id))
+    )
+    for (const [index, thread] of catchUpThreads.entries()) {
+      const messages = catchUpMessages[index] ?? []
       let pending: (typeof messages)[number] | null = null
       for (let i = messages.length - 1; i >= 0; i--) {
         const m = messages[i]
@@ -1728,6 +1739,8 @@ export async function syncInstagramInboxAction(
         }
       }
       if (!pending) continue
+      // Already analysed (draft saved, awaiting a human or auto-send): don't re-run AI on every poll.
+      if (pending.aiDraftReply) continue
       jobs.push({
         id: pending.id,
         threadId: thread.id,
@@ -1836,21 +1849,34 @@ export async function syncInstagramInboxAction(
       }
     }
 
-    if (settings.intakeFlowEnabled && settings.intakeAutoSend && autoSent === 0 && autoDrafted === 0) {
+    // Only warn when customer messages were actually waiting for a reply and none got one —
+    // a sync where every chat already ends with our message is the normal, healthy case.
+    if (
+      jobs.length > 0 &&
+      settings.intakeFlowEnabled &&
+      settings.intakeAutoSend &&
+      autoSent === 0 &&
+      autoDrafted === 0
+    ) {
       autoErrors.push(
         "No auto replies were produced. Confirm intake is saved, Sync again after a customer message, and that the branch Then action is “Send reply and end intake”."
       )
     }
 
-    await gate.repository.recordAudit({
-      action: "messaging.instagram_inbox_synced",
-      entityType: "connected_account",
-      entityId: account.id,
-      summary: `Synced Instagram inbox: ${result.conversations} chats, ${result.messages} messages, ${result.comments} comments; auto-sent ${autoSent}`,
-      actor: { type: "user", id: gate.context.user.id },
-    })
-
-    revalidateMessaging(gate.context.workspace.slug)
+    // Light polls run every few seconds; when they found nothing, skip the audit row and cache
+    // revalidation (otherwise ~1,200 no-op audit rows and page re-renders per hour per open Inbox).
+    const changedAnything =
+      !options?.light || result.messages > 0 || result.comments > 0 || autoSent > 0 || autoDrafted > 0
+    if (changedAnything) {
+      await gate.repository.recordAudit({
+        action: "messaging.instagram_inbox_synced",
+        entityType: "connected_account",
+        entityId: account.id,
+        summary: `Synced Instagram inbox: ${result.conversations} chats, ${result.messages} messages, ${result.comments} comments; auto-sent ${autoSent}`,
+        actor: { type: "user", id: gate.context.user.id },
+      })
+      revalidateMessaging(gate.context.workspace.slug)
+    }
     return {
       ok: true,
       data: {

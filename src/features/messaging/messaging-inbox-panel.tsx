@@ -1,7 +1,7 @@
 "use client"
 
-import { Inbox, Loader2, RefreshCw, Sparkles, Send } from "lucide-react"
-import { useEffect, useState, useTransition } from "react"
+import { Inbox, Loader2, RefreshCw, Send, Sparkles } from "lucide-react"
+import { useEffect, useRef, useState, useTransition } from "react"
 import { toast } from "sonner"
 
 import { EmptyState } from "@/components/states/states"
@@ -11,7 +11,6 @@ import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import {
   draftInboxReplyAction,
-  enableInstagramLiveInboxAction,
   listInboxThreadsAction,
   openInboxThreadAction,
   sendInboxReplyAction,
@@ -23,6 +22,8 @@ import {
   type ConversationMessage,
   type ConversationThread,
 } from "@/lib/domain/messaging"
+
+const LIVE_POLL_MS = 3000
 
 export function MessagingInboxPanel({
   whatsappAccounts,
@@ -43,8 +44,17 @@ export function MessagingInboxPanel({
   const [loaded, setLoaded] = useState(false)
   const [opening, setOpening] = useState(false)
   const [sending, setSending] = useState(false)
-  const [liveHint, setLiveHint] = useState<string | null>(null)
-  const [livePollEnabled, setLivePollEnabled] = useState(true)
+  const [livePhase, setLivePhase] = useState<"idle" | "syncing" | "live" | "error">("idle")
+  const [lastSyncLabel, setLastSyncLabel] = useState<string | null>(null)
+  const [liveError, setLiveError] = useState<string | null>(null)
+
+  const selectedIdRef = useRef<string | null>(null)
+  const replyRef = useRef("")
+  const syncingRef = useRef(false)
+  const igAccountId = instagramAccounts[0]?.id
+
+  selectedIdRef.current = selectedId
+  replyRef.current = reply
 
   const replyAccountId =
     selectedThread?.connectedAccountId ||
@@ -67,83 +77,119 @@ export function MessagingInboxPanel({
     }
   }
 
-  async function pullFromInstagram(silent = false) {
-    const result = await syncInstagramInboxAction(workspace.slug, instagramAccounts[0]?.id)
+  async function applySyncResult(
+    result: Awaited<ReturnType<typeof syncInstagramInboxAction>>,
+    opts: { silent: boolean; refreshOpen: boolean }
+  ) {
     if (!result.ok) {
-      if (!silent) toast.error(result.error)
+      setLivePhase("error")
+      setLiveError(result.error)
+      if (!opts.silent) toast.error(result.error)
       return
     }
-    await refreshThreads(true)
-    // Refresh open chat quietly — never toggle the opening spinner.
-    if (selectedId) {
-      const opened = await openInboxThreadAction(workspace.slug, selectedId)
-      if (opened.ok) {
-        setSelectedThread(opened.data.thread)
-        setMessages(opened.data.messages)
-        const latestDraft = [...opened.data.messages]
-          .reverse()
-          .find((m) => m.direction === "inbound" && m.aiDraftReply)?.aiDraftReply
-        if (latestDraft && !reply.trim()) setReply(latestDraft)
+
+    setLivePhase("live")
+    setLiveError(null)
+    setLastSyncLabel(new Date().toLocaleTimeString())
+
+    const auto = result.data
+    const shouldRefreshUi =
+      !opts.silent || auto.messages > 0 || auto.autoSent > 0 || auto.autoDrafted > 0
+
+    if (shouldRefreshUi) {
+      await refreshThreads(true)
+      if (opts.refreshOpen && selectedIdRef.current) {
+        const opened = await openInboxThreadAction(workspace.slug, selectedIdRef.current)
+        if (opened.ok) {
+          setSelectedThread(opened.data.thread)
+          setMessages(opened.data.messages)
+          const latestDraft = [...opened.data.messages]
+            .reverse()
+            .find((m) => m.direction === "inbound" && m.aiDraftReply)?.aiDraftReply
+          if (latestDraft && !replyRef.current.trim()) setReply(latestDraft)
+        }
       }
     }
-    if (!silent) {
-      const auto = result.data
-      if (auto.autoSent > 0) {
-        toast.success(
-          `Synced · auto-sent ${auto.autoSent} reply${auto.autoSent === 1 ? "" : "ies"} · ${auto.messages} new msgs`
-        )
-      } else if (auto.autoDrafted > 0) {
+
+    if (auto.autoSent > 0) {
+      toast.success(`Auto-sent ${auto.autoSent} reply${auto.autoSent === 1 ? "" : "ies"}`)
+    } else if (!opts.silent) {
+      if (auto.autoDrafted > 0) {
         toast.message(
-          `Synced · ${auto.autoDrafted} AI draft${auto.autoDrafted === 1 ? "" : "s"} ready (auto-send is ${auto.intakeAutoSend ? "on but send failed" : "off"})`
+          `${auto.autoDrafted} draft(s) ready (auto-send ${auto.intakeAutoSend ? "on" : "off"})`
         )
       } else {
-        toast.success(
-          `Live pull · ${auto.conversations} chats · ${auto.messages} msgs · ${auto.comments} comments`
-        )
+        toast.success(`Synced ${auto.conversations} chats · ${auto.messages} msgs`)
       }
-      for (const err of auto.autoErrors.slice(0, 2)) {
-        toast.error(err)
-      }
+    }
+    for (const err of auto.autoErrors.slice(0, 2)) toast.error(err)
+  }
+
+  async function pullFromInstagram(opts: {
+    silent?: boolean
+    light?: boolean
+    force?: boolean
+  } = {}) {
+    const silent = Boolean(opts.silent)
+    const light = Boolean(opts.light)
+    if (!igAccountId) {
+      if (!silent) toast.error("Connect an Instagram account under Integrations first.")
+      return
+    }
+    if (syncingRef.current && !opts.force) return
+    syncingRef.current = true
+    setLivePhase("syncing")
+    try {
+      const result = await syncInstagramInboxAction(workspace.slug, igAccountId, { light })
+      await applySyncResult(result, { silent, refreshOpen: true })
+    } finally {
+      syncingRef.current = false
     }
   }
 
+  // Load thread list immediately, then keep Meta DMs + auto-replies flowing while Inbox is open.
   useEffect(() => {
     let cancelled = false
-    // Load thread list first so chats are clickable immediately; Meta sync runs after.
     void (async () => {
       await refreshThreads(true)
-      if (cancelled) return
-      if (canManage) await pullFromInstagram(true)
+      if (cancelled || !canManage || !igAccountId) return
+      await pullFromInstagram({ silent: true, light: false, force: true })
     })()
     return () => {
       cancelled = true
     }
-  }, [workspace.slug])
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- start once per workspace/account
+  }, [workspace.slug, canManage, igAccountId])
 
-  // While Inbox is open: refresh DB + pull new Instagram messages from Meta.
-  // Needed on localhost where Meta cannot push webhooks to your machine.
   useEffect(() => {
-    const id = window.setInterval(() => {
+    if (!canManage || !igAccountId) return
+
+    let cancelled = false
+    const tick = () => {
+      if (cancelled) return
       if (document.visibilityState !== "visible") return
-      if (livePollEnabled && canManage) void pullFromInstagram(true)
-      else {
-        void refreshThreads(true)
-        if (selectedId) {
-          void openInboxThreadAction(workspace.slug, selectedId).then((result) => {
-            if (result.ok) {
-              setSelectedThread(result.data.thread)
-              setMessages(result.data.messages)
-            }
-          })
-        }
-      }
-    }, 20000)
-    return () => window.clearInterval(id)
-  }, [workspace.slug, selectedId, livePollEnabled, canManage, instagramAccounts])
+      void pullFromInstagram({ silent: true, light: true })
+    }
+
+    const onVisible = () => {
+      if (document.visibilityState === "visible") tick()
+    }
+
+    const id = window.setInterval(tick, LIVE_POLL_MS)
+    document.addEventListener("visibilitychange", onVisible)
+    return () => {
+      cancelled = true
+      window.clearInterval(id)
+      document.removeEventListener("visibilitychange", onVisible)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- stable live loop via refs
+  }, [workspace.slug, canManage, igAccountId])
 
   function openThread(threadId: string) {
     const existing = threads.find((t) => t.id === threadId) ?? null
     setSelectedId(threadId)
+    setMessages([])
+    setReply("")
     if (existing) {
       setSelectedThread(existing)
       setThreads((list) =>
@@ -176,96 +222,60 @@ export function MessagingInboxPanel({
     })()
   }
 
+  const liveBadge =
+    livePhase === "syncing"
+      ? "Checking Instagram…"
+      : livePhase === "error"
+        ? "Live sync paused"
+        : livePhase === "live"
+          ? `Live · last check ${lastSyncLabel ?? "just now"}`
+          : "Starting live sync…"
+
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="max-w-2xl space-y-1">
           <p className="text-sm text-muted-foreground">
-            All customer conversations land here. AI classifies intent and drafts replies. Configure
-            auto-FAQ under <span className="font-medium text-foreground">Settings</span>.
+            All customer conversations land here. Intake auto-replies run while this Inbox tab stays
+            open — no need to keep clicking Sync.
           </p>
-          <p className="text-[11px] text-muted-foreground">
-            {livePollEnabled
-              ? "Live Meta polling is ON while this tab is open (~15s). Keep Inbox visible to see new Instagram DMs/comments."
-              : "Live polling is off — use Sync Instagram or Enable live Instagram."}
-          </p>
-          {liveHint ? (
-            <p className="text-[11px] text-amber-600 dark:text-amber-400 break-all">{liveHint}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant={livePhase === "error" ? "muted" : "brand"} className="font-normal">
+              {livePhase === "syncing" ? (
+                <Loader2 className="mr-1 size-3 animate-spin" />
+              ) : null}
+              {liveBadge}
+            </Badge>
+            <span className="text-[11px] text-muted-foreground">
+              Auto-checks every {LIVE_POLL_MS / 1000}s while this tab is visible.
+            </span>
+          </div>
+          {liveError ? (
+            <p className="text-[11px] text-amber-600 dark:text-amber-400 break-all">{liveError}</p>
           ) : (
             <p className="text-[11px] text-muted-foreground">
-              Note: Meta push webhooks cannot reach localhost. Polling covers local/dev; use a public
-              HTTPS URL for true push.
+              Localhost cannot receive Meta push webhooks — continuous polling covers that. Keep this
+              Inbox tab open (or deploy with a public HTTPS webhook for true push).
             </p>
           )}
         </div>
         <div className="flex flex-wrap gap-2">
           <Button
             size="sm"
-            disabled={pending || !canManage}
-            onClick={() =>
-              startTransition(async () => {
-                const result = await enableInstagramLiveInboxAction(
-                  workspace.slug,
-                  instagramAccounts[0]?.id
-                )
-                if (!result.ok) {
-                  toast.error(result.error)
-                  setLiveHint(result.error)
-                  return
-                }
-                setLivePollEnabled(true)
-                if (result.data.mode === "poll") {
-                  setLiveHint(result.data.detail ?? "Live poll mode (localhost).")
-                  toast.success("Live Instagram polling enabled for this session")
-                  await pullFromInstagram(true)
-                } else {
-                  setLiveHint(
-                    `Webhook: ${result.data.callbackUrl} (verify: ${result.data.verifyTokenHint})`
-                  )
-                  toast.success("Instagram webhook live inbox enabled")
-                }
-              })
-            }
-          >
-            {pending ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}
-            Enable live Instagram
-          </Button>
-          <Button
-            size="sm"
             variant="outline"
-            disabled={pending || !canManage}
+            disabled={pending || !canManage || livePhase === "syncing"}
             onClick={() =>
               startTransition(async () => {
-                const result = await syncInstagramInboxAction(
-                  workspace.slug,
-                  instagramAccounts[0]?.id
-                )
-                if (!result.ok) {
-                  toast.error(result.error)
-                  return
-                }
-                if (result.data.autoSent > 0) {
-                  toast.success(`Synced · auto-sent ${result.data.autoSent} reply(ies)`)
-                } else if (result.data.autoDrafted > 0) {
-                  toast.message(
-                    `Synced · ${result.data.autoDrafted} draft(s) ready (auto-send ${result.data.intakeAutoSend ? "on" : "off"})`
-                  )
-                } else {
-                  toast.success(
-                    `Backfill ${result.data.conversations} chats · ${result.data.messages} messages`
-                  )
-                }
-                for (const err of result.data.autoErrors.slice(0, 2)) toast.error(err)
-                await refreshThreads(true)
+                await pullFromInstagram({ silent: false, light: false, force: true })
               })
             }
           >
-            {pending ? (
+            {livePhase === "syncing" || pending ? (
               <Loader2 className="size-3.5 animate-spin" />
             ) : (
               <RefreshCw className="size-3.5" />
             )}
-            Sync Instagram
+            Sync now
           </Button>
           <Button
             size="sm"
@@ -278,7 +288,7 @@ export function MessagingInboxPanel({
             }
           >
             {pending ? <Loader2 className="size-3.5 animate-spin" /> : <Inbox className="size-3.5" />}
-            Refresh
+            Refresh list
           </Button>
         </div>
       </div>
@@ -292,61 +302,38 @@ export function MessagingInboxPanel({
           <EmptyState
             icon={Inbox}
             title="No conversations yet"
-            description="Pull Instagram DMs/comments with Sync Instagram, or wait for WhatsApp webhook messages."
+            description="Keep this Inbox open — live sync pulls Instagram DMs automatically. WhatsApp arrives via webhook."
           />
           <div className="flex flex-wrap gap-2">
             <Button
-              disabled={pending || !canManage}
+              disabled={pending || !canManage || livePhase === "syncing"}
               onClick={() =>
                 startTransition(async () => {
-                  const result = await syncInstagramInboxAction(
-                    workspace.slug,
-                    instagramAccounts[0]?.id
-                  )
-                  if (!result.ok) {
-                    toast.error(result.error)
-                    return
-                  }
-                  if (result.data.autoSent > 0) {
-                    toast.success(`Synced · auto-sent ${result.data.autoSent} reply(ies)`)
-                  } else {
-                    toast.success(
-                      `Synced ${result.data.conversations} chats · ${result.data.messages} messages`
-                    )
-                  }
-                  for (const err of result.data.autoErrors.slice(0, 2)) toast.error(err)
-                  const refreshed = await listInboxThreadsAction(workspace.slug)
-                  if (refreshed.ok) setThreads(refreshed.data)
+                  await pullFromInstagram({ silent: false, light: false, force: true })
                 })
               }
             >
-              {pending ? (
+              {livePhase === "syncing" || pending ? (
                 <Loader2 className="size-3.5 animate-spin" />
               ) : (
                 <RefreshCw className="size-3.5" />
               )}
-              Sync Instagram now
+              Sync now
             </Button>
           </div>
           <div className="rounded-md border border-border/70 bg-muted/20 p-4 text-sm">
             <p className="font-medium">How to use Inbox + AI</p>
             <ol className="mt-2 list-decimal space-y-1.5 pl-4 text-muted-foreground">
               <li>
-                Run <code className="text-foreground">20261120000100_messaging_inbox.sql</code> in
-                Supabase (once) if you have not already.
-              </li>
-              <li>
-                Instagram: Integrations → Attach token with{" "}
-                <span className="text-foreground">instagram_manage_messages</span> +{" "}
-                <span className="text-foreground">pages_messaging</span>, then click{" "}
-                <span className="text-foreground">Sync Instagram</span>.
+                Instagram: Integrations → Attach token with messaging permissions, then leave this
+                Inbox tab open for live auto-replies.
               </li>
               <li>
                 WhatsApp: keep webhook on Tangent, then message your business number from a phone.
               </li>
               <li>
-                Open a thread → <span className="text-foreground">AI draft</span> →{" "}
-                <span className="text-foreground">Send reply</span>. Auto-FAQ is under Settings.
+                Configure welcome / qualification / auto-send under{" "}
+                <span className="text-foreground">Settings</span>.
               </li>
             </ol>
           </div>

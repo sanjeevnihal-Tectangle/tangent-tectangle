@@ -8,6 +8,7 @@ import {
   processInstagramWebhook,
   type InstagramWebhookBody,
 } from "@/lib/messaging/instagram-webhook"
+import { ingestLeadgenWebhook, type LeadgenWebhookBody } from "@/lib/sales/meta-sync"
 
 /**
  * Meta webhook for Instagram Messaging + comments (and future Page fields).
@@ -15,6 +16,10 @@ import {
  *   Callback URL: {APP_URL}/api/integrations/meta/webhook
  *   Verify token: META_WHATSAPP_VERIFY_TOKEN (same as WhatsApp) or META_WEBHOOK_VERIFY_TOKEN
  * Subscribe fields: messages, comments, live_comments
+ *
+ * Lead Ads: in Meta App → Webhooks → Page, subscribe the `leadgen` field (and subscribe
+ * the app to each Page via POST /{page-id}/subscribed_apps?subscribed_fields=leadgen).
+ * New form submissions are pulled into Sales → Leads automatically.
  */
 export async function GET(request: NextRequest) {
   const mode = request.nextUrl.searchParams.get("hub.mode")
@@ -44,6 +49,19 @@ export async function POST(request: NextRequest) {
   const admin = createClient(publicEnv.NEXT_PUBLIC_SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
     auth: { persistSession: false, autoRefreshToken: false },
   })
+
+  if (body.object === "page") {
+    // Fetch each new lead after responding; Meta only needs the 200.
+    after(async () => {
+      const result = await ingestLeadgenWebhook(admin, body as unknown as LeadgenWebhookBody).catch((error) => ({
+        created: 0,
+        errors: [error instanceof Error ? error.message : String(error)],
+      }))
+      if (result.errors.length > 0) {
+        console.warn("[tangent] Meta leadgen webhook ingestion issues", result.errors)
+      }
+    })
+  }
 
   if (body.object === "instagram") {
     const result = await processInstagramWebhook(admin, body).catch((error) => {
