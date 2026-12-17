@@ -1,5 +1,6 @@
 import type { ApprovalRequest, ApprovalStatus, ExternalActionType, FinancialImpact } from "@/lib/approvals/engine"
 import type { Role } from "@/lib/auth/permissions"
+import type { SalesRepository } from "@/lib/data/sales-types"
 import type { AdAccountView } from "@/lib/domain/ads"
 import type { AnalyticsEventRecord } from "@/lib/domain/analytics"
 import type { ApprovalDecision, ApprovalView } from "@/lib/domain/approvals"
@@ -121,7 +122,7 @@ export interface AgentRunLog {
  * Workspace-scoped persistence. Implementations: Supabase (live, RLS enforced
  * with the user's session) and the local demo store.
  */
-export interface WorkspaceRepository {
+export interface WorkspaceRepository extends SalesRepository {
   readonly persistence: "supabase" | "demo-file" | "demo-memory"
 
   getBusinessProfile(): Promise<BusinessProfile | null>
@@ -243,6 +244,8 @@ export interface WorkspaceRepository {
     aiSummary?: string | null
     metadata?: Record<string, unknown>
   }): Promise<ConversationThread>
+  /** Which of these provider message ids are already stored (one query, for cheap sync polling). */
+  findExistingProviderMessageIds(providerMessageIds: string[]): Promise<Set<string>>
   upsertConversationMessage(input: {
     threadId: string
     direction: ConversationMessage["direction"]

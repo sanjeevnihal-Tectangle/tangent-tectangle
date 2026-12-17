@@ -1,5 +1,7 @@
 import "server-only"
 
+import { createHash } from "node:crypto"
+
 import type { ModelProvider } from "@/lib/ai/provider-types"
 import { createAnthropicProvider } from "@/lib/ai/providers/anthropic"
 import { createFallbackProvider } from "@/lib/ai/providers/fallback"
@@ -55,10 +57,21 @@ function build(id: AIProviderId): ModelProvider {
  * Returns a provider that fails over between every configured AI vendor
  * (AI_PROVIDER_ORDER), or null when no AI credentials are set.
  */
+/** Short, non-reversible fingerprint of a provider's key + models, so a cooldown resets when .env changes. */
+function healthKey(id: AIProviderId): string {
+  const env = serverEnv()
+  const material =
+    id === "openai"
+      ? [env.OPENAI_API_KEY, env.AI_MODEL_FAST, env.AI_MODEL_REASONING]
+      : [env.ANTHROPIC_API_KEY, env.ANTHROPIC_MODEL_FAST, env.ANTHROPIC_MODEL_REASONING]
+  return `${id}:${createHash("sha256").update(material.join("|")).digest("hex").slice(0, 12)}`
+}
+
 export function getModelProvider(): ModelProvider | null {
   const ids = configuredProviderIds()
   if (ids.length === 0) return null
   return createFallbackProvider(ids.map(build), {
+    healthKeys: ids.map(healthKey),
     onFailover: (from, error) =>
       console.warn(`[tangent] AI provider "${from}" failed (${error.kind}): ${error.message} — trying next provider`),
   })

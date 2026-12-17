@@ -5,6 +5,7 @@ import path from "node:path"
 
 import { ApprovalError, canTransition, hashPayload, transition, type ApprovalRequest } from "@/lib/approvals/engine"
 import type { AgentRunLog, AuditEntry, AuditRecord, WorkspaceRepository } from "@/lib/data/types"
+import { createDemoSalesRepository, type DemoSalesData } from "@/lib/data/sales-repository-demo"
 import { decisionToStatus, type ApprovalView } from "@/lib/domain/approvals"
 import type { Product } from "@/lib/domain/product"
 import type { BrandProfile } from "@/lib/domain/brand"
@@ -76,6 +77,7 @@ interface DemoStoreData {
   creativeProjects?: CreativeProject[]
   contentItems?: ContentItem[]
   usage: { key: string; quantity: number; at: string }[]
+  sales?: DemoSalesData
 }
 
 const STORE_FILE = path.join(process.cwd(), ".tangent-demo", "store.json")
@@ -149,6 +151,8 @@ export function createDemoRepository(): WorkspaceRepository {
     get persistence() {
       return persistence
     },
+
+    ...createDemoSalesRepository({ load, mutate }),
 
     async getBusinessProfile() {
       return (await load()).businessProfile
@@ -668,6 +672,15 @@ export function createDemoRepository(): WorkspaceRepository {
         data.conversationThreads = [saved, ...(data.conversationThreads ?? [])]
         return saved
       })
+    },
+    async findExistingProviderMessageIds(providerMessageIds) {
+      const { conversationMessages = [] } = await load()
+      const wanted = new Set(providerMessageIds)
+      return new Set(
+        conversationMessages
+          .map((m) => m.providerMessageId)
+          .filter((id): id is string => Boolean(id && wanted.has(id)))
+      )
     },
     async upsertConversationMessage(input) {
       return mutate((data) => {

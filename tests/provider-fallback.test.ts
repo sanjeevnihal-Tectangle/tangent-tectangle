@@ -111,4 +111,45 @@ describe("provider failover", () => {
     await expect(collect(provider.streamText(request))).rejects.toThrow(/mid-stream/)
     expect(anthropic.calls).toBe(0)
   })
+
+  it("fails fast without calling anyone once every provider has a bad key", async () => {
+    let now = 0
+    const health = new ProviderHealth(() => now)
+    const openai = fakeProvider("openai", { fail: "auth" })
+    const anthropic = fakeProvider("anthropic", { fail: "auth" })
+    const provider = createFallbackProvider([openai, anthropic], { health })
+    await expect(provider.generateStructured(request)).rejects.toMatchObject({ kind: "auth" })
+    expect([openai.calls, anthropic.calls]).toEqual([1, 1])
+
+    await expect(provider.generateStructured(request)).rejects.toThrow(/No AI provider could complete the request/)
+    await expect(collect(provider.streamText(request))).rejects.toMatchObject({ kind: "auth" })
+    expect([openai.calls, anthropic.calls]).toEqual([1, 1])
+
+    now += 11 * 60_000
+    await expect(provider.generateStructured(request)).rejects.toMatchObject({ kind: "auth" })
+    expect([openai.calls, anthropic.calls]).toEqual([2, 2])
+  })
+
+  it("still retries when the only failures were transient", async () => {
+    const health = new ProviderHealth(() => 0)
+    const openai = fakeProvider("openai", { fail: "unavailable" })
+    const anthropic = fakeProvider("anthropic", { fail: "unavailable" })
+    const provider = createFallbackProvider([openai, anthropic], { health })
+    await expect(provider.generateStructured(request)).rejects.toBeInstanceOf(ProviderError)
+    await expect(provider.generateStructured(request)).rejects.toBeInstanceOf(ProviderError)
+    expect([openai.calls, anthropic.calls]).toEqual([2, 2])
+  })
+
+  it("forgets a cooldown as soon as the credentials fingerprint changes", async () => {
+    const health = new ProviderHealth(() => 0)
+    const badOpenai = fakeProvider("openai", { fail: "auth" })
+    await expect(
+      createFallbackProvider([badOpenai], { health, healthKeys: ["openai:old-key"] }).generateStructured(request)
+    ).rejects.toMatchObject({ kind: "auth" })
+
+    const fixedOpenai = fakeProvider("openai", {})
+    const result = await createFallbackProvider([fixedOpenai], { health, healthKeys: ["openai:new-key"] }).generateStructured(request)
+    expect(result.model).toBe("openai-model")
+    expect(fixedOpenai.calls).toBe(1)
+  })
 })

@@ -22,11 +22,12 @@ import {
   SidebarMenuItem,
   SidebarRail,
 } from "@/components/ui/sidebar"
-import { NAV_GROUPS, workspaceHref } from "@/lib/navigation"
+import { NAV_GROUPS, navItemForPath, workspaceHref } from "@/lib/navigation"
 
 export function AppSidebar() {
   const { workspace } = useWorkspace()
   const pathname = usePathname()
+  const activeId = navItemForPath(pathname)?.item.id ?? null
 
   return (
     <Sidebar collapsible="icon">
@@ -53,7 +54,7 @@ export function AppSidebar() {
               <SidebarMenu>
                 {group.items.map((item) => {
                   const href = workspaceHref(workspace.slug, item.segment)
-                  const active = pathname === href || pathname.startsWith(`${href}/`)
+                  const active = item.id === activeId
                   return (
                     <SidebarMenuItem key={item.id}>
                       <SidebarMenuButton

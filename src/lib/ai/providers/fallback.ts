@@ -15,6 +15,7 @@ const COOLDOWN_MS: Partial<Record<ProviderErrorKind, number>> = {
 /** Shared, in-process record of providers that recently failed. */
 export class ProviderHealth {
   private readonly coolingUntil = new Map<string, number>()
+  private readonly hardFailures = new Map<string, ProviderError>()
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -22,13 +23,22 @@ export class ProviderHealth {
     return (this.coolingUntil.get(providerId) ?? 0) > this.now()
   }
 
-  recordFailure(providerId: string, kind: ProviderErrorKind): void {
+  /** The auth/quota error behind a provider's current cooldown, if any. */
+  hardFailure(providerId: string): ProviderError | null {
+    if (!this.isCooling(providerId)) return null
+    return this.hardFailures.get(providerId) ?? null
+  }
+
+  recordFailure(providerId: string, kind: ProviderErrorKind, error?: ProviderError): void {
     const cooldown = COOLDOWN_MS[kind]
     if (cooldown) this.coolingUntil.set(providerId, this.now() + cooldown)
+    if (error && HARD_FAILURES.has(kind)) this.hardFailures.set(providerId, error)
+    else this.hardFailures.delete(providerId)
   }
 
   recordSuccess(providerId: string): void {
     this.coolingUntil.delete(providerId)
+    this.hardFailures.delete(providerId)
   }
 }
 
@@ -52,9 +62,17 @@ function allFailed(errors: ProviderError[]): ProviderError {
   )
 }
 
+/** Failures that won't fix themselves by retrying the same credentials. */
+const HARD_FAILURES = new Set<ProviderErrorKind>(["auth", "quota"])
+
 export interface FallbackOptions {
   health?: ProviderHealth
   onFailover?: (from: string, error: ProviderError) => void
+  /**
+   * Health-tracking key per provider (same order as `providers`). Defaults to the provider id.
+   * Include a credentials fingerprint so fixing a key in .env clears its cooldown immediately.
+   */
+  healthKeys?: string[]
 }
 
 /**
@@ -66,27 +84,43 @@ export interface FallbackOptions {
 export function createFallbackProvider(providers: ModelProvider[], options: FallbackOptions = {}): ModelProvider {
   if (providers.length === 0) throw new Error("At least one provider is required")
   const health = options.health ?? sharedHealth
-
+  const keyOf = new Map(providers.map((p, i) => [p, options.healthKeys?.[i] ?? p.id]))
+  const key = (p: ModelProvider) => keyOf.get(p) ?? p.id
   const ordered = () => [
-    ...providers.filter((p) => !health.isCooling(p.id)),
-    ...providers.filter((p) => health.isCooling(p.id)),
+    ...providers.filter((p) => !health.isCooling(key(p))),
+    ...providers.filter((p) => health.isCooling(key(p))),
   ]
 
+  /** When every provider is cooling after a hard failure, retrying is pointless: fail immediately. */
+  const failFastError = (): ProviderError | null => {
+    const errors: ProviderError[] = []
+    for (const p of providers) {
+      const hard = health.hardFailure(key(p))
+      if (!hard) return null
+      errors.push(hard)
+    }
+    return allFailed(errors)
+  }
+
   const fail = (provider: ModelProvider, error: ProviderError) => {
-    health.recordFailure(provider.id, error.kind)
+    health.recordFailure(key(provider), error.kind, error)
     options.onFailover?.(provider.id, error)
   }
+
+  const succeed = (provider: ModelProvider) => health.recordSuccess(key(provider))
 
   return {
     id: providers.map((p) => p.id).join("+"),
     modelFor: (tier) => ordered()[0]!.modelFor(tier),
 
     async generateStructured(request) {
+      const fast = failFastError()
+      if (fast) throw fast
       const errors: ProviderError[] = []
       for (const provider of ordered()) {
         try {
           const result = await provider.generateStructured(request)
-          health.recordSuccess(provider.id)
+          succeed(provider)
           return result
         } catch (error) {
           const providerError = asProviderError(error, provider.id)
@@ -99,6 +133,8 @@ export function createFallbackProvider(providers: ModelProvider[], options: Fall
     },
 
     async *streamText(request) {
+      const fast = failFastError()
+      if (fast) throw fast
       const errors: ProviderError[] = []
       for (const provider of ordered()) {
         let emitted = false
@@ -107,7 +143,7 @@ export function createFallbackProvider(providers: ModelProvider[], options: Fall
             if (chunk.type === "delta") emitted = true
             yield chunk
           }
-          health.recordSuccess(provider.id)
+          succeed(provider)
           return
         } catch (error) {
           const providerError = asProviderError(error, provider.id)
