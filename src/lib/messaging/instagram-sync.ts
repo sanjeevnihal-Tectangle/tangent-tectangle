@@ -42,7 +42,34 @@ type PageWithIg = {
   instagram_business_account?: { id: string; username?: string }
 }
 
+/** Last synced Graph `updated_time` per `${connectedAccountId}:${conversationId}` (in-process). */
+const conversationSeen = new Map<string, string>()
+
+const pageResolveCache = new Map<
+  string,
+  { pageId: string; pageToken: string; igUsername?: string; expiresAt: number }
+>()
+
 export async function resolvePageForInstagram(input: {
+  accessToken: string
+  igUserId: string
+}): Promise<{ pageId: string; pageToken: string; igUsername?: string }> {
+  const cacheKey = `${input.igUserId}:${input.accessToken.slice(0, 12)}`
+  const cached = pageResolveCache.get(cacheKey)
+  if (cached && cached.expiresAt > Date.now()) {
+    return {
+      pageId: cached.pageId,
+      pageToken: cached.pageToken,
+      igUsername: cached.igUsername,
+    }
+  }
+
+  const resolved = await resolvePageForInstagramUncached(input)
+  pageResolveCache.set(cacheKey, { ...resolved, expiresAt: Date.now() + 5 * 60_000 })
+  return resolved
+}
+
+async function resolvePageForInstagramUncached(input: {
   accessToken: string
   igUserId: string
 }): Promise<{ pageId: string; pageToken: string; igUsername?: string }> {
@@ -158,6 +185,8 @@ export type InstagramSyncResult = {
   messages: number
   comments: number
   threads: ConversationThread[]
+  /** Newly inserted inbound DM messages (for intake / AI on localhost poll). */
+  newInbound: { id: string; threadId: string; body: string; participantName: string }[]
 }
 
 export async function syncInstagramInbox(input: {
@@ -167,6 +196,8 @@ export async function syncInstagramInbox(input: {
   igUserId: string
   accessToken: string
   ourIgUsername?: string
+  /** Faster poll path: fewer conversations, skip media comments. */
+  light?: boolean
 }): Promise<InstagramSyncResult> {
   const resolved = await resolvePageForInstagram({
     accessToken: input.accessToken,
@@ -174,22 +205,56 @@ export async function syncInstagramInbox(input: {
   })
 
   const ourIgId = input.igUserId
-  const conversations = await graphGet<{ data?: GraphConversation[] }>(
-    `/${resolved.pageId}/conversations`,
-    resolved.pageToken,
-    {
-      platform: "instagram",
-      fields:
-        "id,updated_time,participants{id,username,name},messages.limit(30){id,message,created_time,from}",
-      limit: "25",
+  const light = Boolean(input.light)
+  const seenKey = (conversationId: string) => `${input.connectedAccountId}:${conversationId}`
+  let conversations: { data?: GraphConversation[] }
+  if (light) {
+    // Asking Graph for 12 conversations *with* nested messages takes ~4s. Instead list just ids + updated_time
+    // (cheap), and only fetch messages for conversations that changed since we last synced them.
+    const list = await graphGet<{ data?: Pick<GraphConversation, "id" | "updated_time">[] }>(
+      `/${resolved.pageId}/conversations`,
+      resolved.pageToken,
+      { platform: "instagram", fields: "id,updated_time", limit: "12" }
+    )
+    const changed = (list.data ?? []).filter(
+      (c) => conversationSeen.get(seenKey(c.id)) !== (c.updated_time ?? "")
+    )
+    conversations = {
+      data: await Promise.all(
+        changed.map((c) =>
+          graphGet<GraphConversation>(`/${c.id}`, resolved.pageToken, {
+            fields:
+              "id,updated_time,participants{id,username,name},messages.limit(12){id,message,created_time,from}",
+          })
+        )
+      ),
     }
-  )
+  } else {
+    conversations = await graphGet<{ data?: GraphConversation[] }>(
+      `/${resolved.pageId}/conversations`,
+      resolved.pageToken,
+      {
+        platform: "instagram",
+        fields:
+          "id,updated_time,participants{id,username,name},messages.limit(30){id,message,created_time,from}",
+        limit: "25",
+      }
+    )
+  }
 
   let messageCount = 0
   let conversationCount = 0
   const touchedThreads: ConversationThread[] = []
+  const newInbound: InstagramSyncResult["newInbound"] = []
+
+  // One query to learn which Graph messages we already stored, instead of one lookup per message.
+  const alreadyStored = await input.repository.findExistingProviderMessageIds(
+    (conversations.data ?? []).flatMap((c) => (c.messages?.data ?? []).map((m) => m.id).filter(Boolean))
+  )
 
   for (const convo of conversations.data ?? []) {
+    // Light polls run every few seconds: skip conversations with nothing new so an idle inbox costs ~2 queries.
+    if (light && (convo.messages?.data ?? []).every((m) => alreadyStored.has(m.id))) continue
     const participants = convo.participants?.data ?? []
     const other =
       participants.find((p) => p.id && p.id !== ourIgId) ??
@@ -212,18 +277,28 @@ export async function syncInstagramInbox(input: {
       connectedAccountId: input.connectedAccountId,
       contactId: null,
       externalThreadKey: `ig_dm:${convo.id}`,
-      participantHandle: other.username ? `@${other.username}` : other.id,
-      participantName: other.name || other.username || other.id,
+      // Store Instagram-scoped user id so session replies can address the recipient.
+      participantHandle: other.id,
+      participantName: other.username
+        ? `@${other.username}`
+        : other.name || other.id,
       status: "open",
       lastMessageAt: lastAt,
       lastMessagePreview: preview,
       lastInboundAt: msgs.some((m) => m.from?.id && m.from.id !== ourIgId) ? lastAt : null,
       unreadCountDelta: msgs.filter((m) => m.from?.id && m.from.id !== ourIgId).length,
-      metadata: { conversationId: convo.id, pageId: resolved.pageId, kind: "dm" },
+      metadata: {
+        conversationId: convo.id,
+        pageId: resolved.pageId,
+        participantIgId: other.id,
+        kind: "dm",
+      },
     })
     touchedThreads.push(thread)
 
     for (const msg of msgs) {
+      // Stored already: upserting it would be a no-op lookup (created: false).
+      if (alreadyStored.has(msg.id)) continue
       const fromId = msg.from?.id
       const inbound = Boolean(fromId && fromId !== ourIgId)
       const body = (msg.message || "").trim() || "(media / non-text message)"
@@ -241,12 +316,38 @@ export async function syncInstagramInbox(input: {
         occurredAt,
         metadata: { from: msg.from ?? null, kind: "dm" },
       })
-      if (saved) messageCount += 1
+      if (saved?.created) {
+        messageCount += 1
+        if (inbound) {
+          newInbound.push({
+            id: saved.message.id,
+            threadId: thread.id,
+            body: saved.message.body,
+            participantName: thread.participantName || thread.participantHandle || "Customer",
+          })
+        }
+      }
     }
   }
 
-  // Recent media comments (public engagement).
+  // Every conversation above is now stored: remember its updated_time so light polls can skip it until it changes.
+  // (Set only after the loop, so a failed sync is retried in full next time.)
+  for (const convo of conversations.data ?? []) {
+    conversationSeen.set(seenKey(convo.id), convo.updated_time ?? "")
+  }
+
+  // Recent media comments (public engagement). Skip on light polls for speed.
   let commentCount = 0
+  if (light) {
+    return {
+      conversations: conversationCount,
+      messages: messageCount,
+      comments: 0,
+      threads: touchedThreads,
+      newInbound,
+    }
+  }
+
   const media = await graphGet<{
     data?: { id: string; caption?: string; comments?: { data?: GraphComment[] } }[]
   }>(`/${ourIgId}/media`, input.accessToken, {
@@ -303,7 +404,7 @@ export async function syncInstagramInbox(input: {
         occurredAt,
         metadata: { kind: "comment", mediaId: post.id, from: comment.from ?? null },
       })
-      if (saved) {
+      if (saved?.created) {
         messageCount += 1
         commentCount += 1
       }
@@ -315,5 +416,6 @@ export async function syncInstagramInbox(input: {
     messages: messageCount,
     comments: commentCount,
     threads: touchedThreads,
+    newInbound,
   }
 }

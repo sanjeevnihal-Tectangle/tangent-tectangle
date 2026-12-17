@@ -3,16 +3,12 @@ import { after, NextResponse, type NextRequest } from "next/server"
 
 import { publicEnv } from "@/lib/env/public"
 import { serverEnv } from "@/lib/env/server"
-import {
-  applyInboundUnderstanding,
-  isFaqAutoReplyAllowed,
-  loadOrgMessagingSettings,
-  understandInboundMessage,
-} from "@/lib/messaging/inbox"
+import { processInboundAiAndMaybeReply } from "@/lib/messaging/inbox"
 import {
   processInstagramWebhook,
   type InstagramWebhookBody,
 } from "@/lib/messaging/instagram-webhook"
+import { ingestLeadgenWebhook, type LeadgenWebhookBody } from "@/lib/sales/meta-sync"
 
 /**
  * Meta webhook for Instagram Messaging + comments (and future Page fields).
@@ -20,6 +16,10 @@ import {
  *   Callback URL: {APP_URL}/api/integrations/meta/webhook
  *   Verify token: META_WHATSAPP_VERIFY_TOKEN (same as WhatsApp) or META_WEBHOOK_VERIFY_TOKEN
  * Subscribe fields: messages, comments, live_comments
+ *
+ * Lead Ads: in Meta App → Webhooks → Page, subscribe the `leadgen` field (and subscribe
+ * the app to each Page via POST /{page-id}/subscribed_apps?subscribed_fields=leadgen).
+ * New form submissions are pulled into Sales → Leads automatically.
  */
 export async function GET(request: NextRequest) {
   const mode = request.nextUrl.searchParams.get("hub.mode")
@@ -50,6 +50,19 @@ export async function POST(request: NextRequest) {
     auth: { persistSession: false, autoRefreshToken: false },
   })
 
+  if (body.object === "page") {
+    // Fetch each new lead after responding; Meta only needs the 200.
+    after(async () => {
+      const result = await ingestLeadgenWebhook(admin, body as unknown as LeadgenWebhookBody).catch((error) => ({
+        created: 0,
+        errors: [error instanceof Error ? error.message : String(error)],
+      }))
+      if (result.errors.length > 0) {
+        console.warn("[tangent] Meta leadgen webhook ingestion issues", result.errors)
+      }
+    })
+  }
+
   if (body.object === "instagram") {
     const result = await processInstagramWebhook(admin, body).catch((error) => {
       console.warn("[tangent] Instagram webhook processing failed", error)
@@ -59,7 +72,6 @@ export async function POST(request: NextRequest) {
     if (result.processed > 0) {
       after(async () => {
         try {
-          // Light AI draft on newest inbound Instagram messages (draft_only / auto_faq settings).
           const { data: recent } = await admin
             .from("conversation_messages")
             .select("id, thread_id, organization_id, body, direction, ai_draft_reply")
@@ -75,48 +87,25 @@ export async function POST(request: NextRequest) {
               organization_id: string
               body: string
             }
-            const settings = await loadOrgMessagingSettings(admin, message.organization_id)
-            if (!settings.inboxAiEnabled) continue
-
-            const { data: org } = await admin
-              .from("organizations")
-              .select("name")
-              .eq("id", message.organization_id)
-              .maybeSingle()
             const { data: thread } = await admin
               .from("conversation_threads")
-              .select("participant_name, channel")
+              .select("participant_name, connected_account_id")
               .eq("id", message.thread_id)
               .maybeSingle()
-            const { data: history } = await admin
-              .from("conversation_messages")
-              .select("direction, body")
-              .eq("thread_id", message.thread_id)
-              .order("occurred_at", { ascending: true })
-              .limit(20)
 
-            const understanding = await understandInboundMessage({
-              businessName: (org as { name?: string } | null)?.name || "Business",
-              businessSummary: "",
-              channel: "instagram",
-              participantName:
-                (thread as { participant_name?: string } | null)?.participant_name || "Customer",
-              recentMessages: (history ?? []) as { direction: string; body: string }[],
-              latestInbound: message.body,
-            })
-            if (!understanding) continue
-
-            await applyInboundUnderstanding({
+            await processInboundAiAndMaybeReply({
               admin,
               organizationId: message.organization_id,
               threadId: message.thread_id,
               messageId: message.id,
-              understanding,
+              connectedAccountId:
+                (thread as { connected_account_id?: string | null } | null)?.connected_account_id ??
+                null,
+              channel: "instagram",
+              body: message.body,
+              participantName:
+                (thread as { participant_name?: string } | null)?.participant_name || "Customer",
             })
-
-            // Auto-send only for WhatsApp session path today; Instagram stays draft_only for safety.
-            void isFaqAutoReplyAllowed
-            void settings.autoReplyMode
           }
         } catch (error) {
           console.warn("[tangent] Instagram webhook AI draft failed", error)
